@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shockput</title>
+<style>
+:root{color-scheme:light}*{box-sizing:border-box}body{margin:0;background:#eee;color:#101010;font:14px ui-monospace,SFMono-Regular,Consolas,monospace;min-height:100svh;display:grid;place-items:center;padding:12px}main{width:min(100%,max(350px,calc((100svh - 126px)*4/3)),960px)}canvas{display:block;width:100%;height:auto;aspect-ratio:4/3;image-rendering:pixelated;background:#000;border:2px solid #111}p{margin:8px 0;line-height:1.35}.controls{display:flex;align-items:center;gap:12px}button{background:#fff;color:#111;border:2px solid #111;border-radius:0;font:700 15px inherit;font-family:inherit;font-weight:bold;padding:11px 20px;user-select:none;touch-action:none;-webkit-touch-callout:none;min-height:46px}button:active{background:#111;color:#fff}button:focus-visible{outline:2px dashed #111;outline-offset:3px}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+</style>
+</head>
+<body><main>
+<canvas id="game" width="320" height="240" aria-label="Shockput. Black ball on a ring to the left of the numbered scoring field." aria-describedby="instructions"></canvas>
+<ol id="instructions" style="margin:8px 0;padding-left:1.55em;line-height:1.35"><li><strong>HOLD ↓</strong> while the ball falls to build speed. Let go as it starts to rise.</li><li><strong>TAP ↓</strong> while it’s still rising to throw a high arc.</li></ol><p>Score by landing distance. A high arc earns the final point for 50.</p>
+<div class="controls"><button type="button" id="down" aria-label="Down, hold to pull or tap to throw">▼ DOWN</button><span>3 rounds · 50 per round</span></div>
+<div id="announce" class="sr" aria-live="polite"></div>
+</main>
+<script>
+'use strict';
+const canvas=document.getElementById('game'), ctx=canvas.getContext('2d');
+const button=document.getElementById('down'), live=document.getElementById('announce');
+const X=43,Y=133,R=27,G=168,PULL=350,MIN=0.82,DT=1/240,TAP=0.155;
+const FIELD={left:77,right:300,top:70,bottom:189,ground:177};
+const START=3.63, PERFECT_APEX=54;
+let theta,omega,mode,score,fouls,rounds=[],held=null,message='',clock=0,flight=null,mark=null,trace=null;
+let audio=null;
+const sq=x=>x*x;
+const idleSpeed=a=>Math.sqrt(sq(MIN)+2*G/R*(1+Math.sin(a)));
+function ring(){theta=START;omega=idleSpeed(theta);mode='ring';held=null;clock=0;}
+function reset(){rounds=[];fouls=0;score=0;message='';mark=trace=flight=null;ring();live.textContent='New game. Round 1 of 3.';}
+const total=()=>rounds.reduce((sum,value)=>sum+(value==='X'?0:value),0);
+const ORDINALS=['1ST','2ND','3RD'];
+function tone(hz, seconds=.075){
+ if(!audio||audio.state!=='running')return;
+ const wave=audio.createOscillator(),gain=audio.createGain(),t=audio.currentTime;
+ wave.type='square';wave.frequency.value=hz;gain.gain.setValueAtTime(.043,t);gain.gain.exponentialRampToValueAtTime(.001,t+seconds);
+ wave.connect(gain);gain.connect(audio.destination);wave.start(t);wave.stop(t+seconds);
+}
+function push(source,time=performance.now()){
+ if(held||mode==='flight'||mode==='result')return;
+ try { const AC=window.AudioContext||window.webkitAudioContext;if(AC){audio ||= new AC();audio.resume().catch(()=>{});} }catch(_){}
+ held={source,time};
+}
+function lift(source,time=performance.now()){
+ if(!held||held.source!==source)return;
+ const quick=(time-held.time)<TAP*1000;held=null;
+ if(mode==='over'){reset();return;}
+ if(mode==='ring'&&quick) launch();
+}
+function launch(){
+ flight={x:X+R*Math.cos(theta),y:Y+R*Math.sin(theta),vx:-R*Math.sin(theta)*omega,vy:R*Math.cos(theta)*omega,t:0};
+ flight.end=(-flight.vy+Math.sqrt(sq(flight.vy)+2*G*(FIELD.ground-flight.y)))/G;
+ trace=flight;mark=null;mode='flight';message='';tone(440,.045);
+}
+function settle(){
+ const x=flight.x+flight.vx*flight.end;
+ const legal=x>=FIELD.left&&x<=FIELD.right;
+ mark={x,legal};
+ if(!legal){fouls++;message=x<FIELD.left?'FOUL: SHORT / LEFT':'FOUL: PAST 50';tone(113,.22);}
+ else {
+  const distanceScore=Math.round(50*(x-FIELD.left)/(FIELD.right-FIELD.left));
+  const apex=flight.y-sq(Math.min(0,flight.vy))/(2*G);
+  // Field markings show distance points. Only the final point requires a high arc.
+  const missedPerfect=distanceScore===50&&apex>PERFECT_APEX;
+  score=missedPerfect?49:distanceScore;
+  message=score===50?'PERFECT 50':missedPerfect?'49 / HIGH ARC FOR 50':score+' POINTS';
+  tone(score===50?990:660,.12);
+ }
+ const completed=legal||fouls===3;
+ if(completed){
+  if(!legal){score='X';message='ROUND SCORED X';}
+  rounds.push(score);
+ }
+ live.textContent=legal?message:message+'. '+fouls+' of 3 fouls.';
+ if(rounds.length===3){
+  mode='over';live.textContent+=' Final scores: '+rounds.join(', ')+'. Total '+total()+' out of 150. Press Down to start a new game.';
+ }else{mode='result';clock=0;}
+
+}
+function step(now){
+ if(mode==='ring'){
+  const a=G+(held&&now-held.time>=1000*TAP?PULL:0);
+  // Velocity Verlet: tangential gravity is a*cos(theta) in screen coordinates.
+  const half=omega+0.5*DT*a/R*Math.cos(theta);
+  theta=(theta+DT*half)%(Math.PI*2);
+  omega=half+0.5*DT*a/R*Math.cos(theta);
+ }else if(mode==='flight'){
+  flight.t=Math.min(flight.t+DT,flight.end);
+  if(flight.t>=flight.end)settle();
+ }else if(mode==='result'){
+  clock+=DT;if(clock>0.95){
+   if(mark?.legal||fouls===3){fouls=0;score=0;message='';mark=trace=flight=null;live.textContent='Round '+(rounds.length+1)+' of 3.';}
+   ring();
+  }
+ }
+}
+function pos(f,t){return [f.x+f.vx*t,f.y+f.vy*t+.5*G*t*t];}
+function text(s,x,y,size=9,align='left'){
+ ctx.font='bold '+size+'px monospace';ctx.textAlign=align;ctx.textBaseline='top';ctx.fillText(s,x,y);
+}
+function ball(x,y,r=5){ctx.beginPath();ctx.arc(Math.round(x),Math.round(y),r,0,Math.PI*2);ctx.fill();}
+function box(x,y,w,h){ctx.strokeRect(x+.5,y+.5,w,h);}
+function path(x1,y1,x2,y2){ctx.beginPath();ctx.moveTo(x1+.5,y1+.5);ctx.lineTo(x2+.5,y2+.5);ctx.stroke();}
+function draw(now){
+ ctx.fillStyle='#000';ctx.fillRect(0,0,320,240);ctx.fillStyle=ctx.strokeStyle='#fff';ctx.lineWidth=1;
+ text('SHOCKPUT',300,14,20,'right');
+ text('YOUR SCORE',12,12,8);box(12,24,57,30);text(score==='X'?'X':String(score).padStart(2,'0'),40,28,21,'center');
+ for(let i=0;i<fouls;i++)text('X',16+15*i,59,12);
+ ctx.beginPath();ctx.arc(X,Y,R,0,Math.PI*2);ctx.stroke();
+ box(FIELD.left,FIELD.top,FIELD.right-FIELD.left,FIELD.bottom-FIELD.top);
+ for(let i=5;i<50;i+=5){
+  const x=Math.round(FIELD.left+(FIELD.right-FIELD.left)*i/50), major=i%10===0;
+  path(x,major?98:120,x,major?169:158);if(major)text(String(i),x,79,11,'center');
+ }
+ text('50',296,79,9,'right');
+ if(trace){
+  ctx.save();ctx.strokeStyle='#aaa';ctx.beginPath();ctx.rect(2,39,316,150);ctx.clip();ctx.beginPath();ctx.setLineDash([3,5]);
+  const n=Math.max(1,Math.ceil(trace.t*75));for(let i=0;i<=n;i++){const [x,y]=pos(trace,trace.t*i/n);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}
+  ctx.stroke();ctx.restore();
+ }
+ if(mode==='ring')ball(X+R*Math.cos(theta),Y+R*Math.sin(theta));
+ if(mode==='flight'){const [x,y]=pos(flight,flight.t);ball(x,y);}
+ if(mark&&(mode==='result'||mode==='over')){
+  if(mark.legal)ball(mark.x,FIELD.ground,4);
+  else {const x=Math.max(5,Math.min(314,Math.round(mark.x)));path(x-4,173,x+4,181);path(x-4,181,x+4,173);}
+ }
+ const pulling=mode==='ring'&&held&&(now-held.time>=1000*TAP);
+ text(pulling?'PULLING DOWN':message||'TAP TO THROW / HOLD TO PULL',12,203,9);
+ text('ROUND '+Math.min(rounds.length+((mode==='result'&& (mark?.legal||fouls===3))?0:1),3)+'/3',300,203,9,'right');
+ ORDINALS.forEach((label,i)=>text(label+' '+(rounds[i]??'--'),12+i*64,220,10));
+ if(mode==='over'){
+  ctx.fillStyle='#000';ctx.fillRect(96,92,198,79);ctx.fillStyle='#fff';box(96,92,198,79);
+  text('FINAL SCORE',195,98,13,'center');
+  ORDINALS.forEach((label,i)=>text(label+' '+rounds[i],132+i*63,116,10,'center'));
+  text('TOTAL '+total()+' / 150',195,132,14,'center');
+  text('DOWN: NEW GAME',195,154,9,'center');
+ }
+}
+window.addEventListener('keydown',e=>{
+ if(e.code==='ArrowDown'||(['Space','Enter'].includes(e.code)&&e.target===button)){
+  e.preventDefault();if(!e.repeat)push('key');
+ }
+});
+window.addEventListener('keyup',e=>{
+ if(e.code==='ArrowDown'||(['Space','Enter'].includes(e.code)&&held?.source==='key')){
+  e.preventDefault();lift('key');
+ }
+});
+button.addEventListener('pointerdown',e=>{if(e.button!==0||!e.isPrimary)return;e.preventDefault();button.setPointerCapture(e.pointerId);push(e.pointerId);});
+button.addEventListener('pointerup',e=>lift(e.pointerId));
+button.addEventListener('pointercancel',e=>{if(held?.source===e.pointerId)held=null;});
+button.addEventListener('lostpointercapture',e=>{if(held?.source===e.pointerId)held=null;});
+button.addEventListener('click',e=>{if(e.detail===0&&!held){push('assist');lift('assist');}});
+window.addEventListener('blur',()=>{held=null;});
+document.addEventListener('visibilitychange',()=>{held=null;});
+let previous=performance.now(),acc=0;
+function frame(now){
+ acc+=Math.min(.066,Math.max(0,(now-previous)/1000));previous=now;
+ while(acc>=DT){step(now-acc*1000);acc-=DT;}draw(now);requestAnimationFrame(frame);
+}
+reset();requestAnimationFrame(frame);
+</script>
+</body></html>
